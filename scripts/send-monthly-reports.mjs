@@ -89,16 +89,19 @@ async function main() {
   const test = process.env.TEST_MAIL === "true";
   const check = process.env.CHECK_ONLY === "true";
   if (check && test) throw new Error("Selecciona solo un modo de prueba.");
+  const resend = process.env.RESEND_PERIOD || "";
+  if (resend && (test || check)) throw new Error("No se puede combinar reenvío y comprobación.");
   const now = dateParts();
   const today = `${now.year}-${now.month}-${now.day}`;
   const scheduledDay = secondWorkingDay(Number(now.year), Number(now.month));
   const forced = process.env.FORCE_SEND === "true";
-  if (!test && !check && !forced && today !== scheduledDay) {
+  const period = previousMonth(Number(now.year), Number(now.month));
+  if (resend && resend !== period) throw new Error("El periodo solicitado no coincide con el mes anterior.");
+  if (!test && !check && !forced && !resend && today !== scheduledDay) {
     console.log(`Hoy ${today} no es el día de envío (${scheduledDay}).`);
     return;
   }
 
-  const period = previousMonth(Number(now.year), Number(now.month));
   const database = await connectReportDatabase();
   const transport = await connectPartesMail(database, "iurdana");
   if (test) {
@@ -121,26 +124,29 @@ async function main() {
   let sent = 0;
   for (const [uid, device] of Object.entries(devices)) {
     const markerPath = `monthlyExports/${period}/${uid}`;
-    if (await database.read(markerPath)) continue;
+    const alreadySent = Boolean(await database.read(markerPath));
+    if (resend ? !alreadySent : alreadySent) continue;
     const records = Object.values(device.records || {})
       .filter(record => String(record.date || "").startsWith(period))
       .sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.startTime).localeCompare(String(b.startTime)));
     if (!records.length) continue;
     const workers = [...new Set(records.map(record => record.worker).filter(Boolean))];
     const deviceName = device.metadata?.name || workers.join(", ") || uid.slice(0, 8);
-    const fileName = `partes_${period}_${safeName(deviceName)}.xlsx`;
+    const fileName = `partes_${period}_${safeName(deviceName)}${resend ? "_horas" : ""}.xlsx`;
     const content = await workbookBuffer(records);
     const info = await transport.sendMail({
       from: process.env.MAIL_FROM,
       to: process.env.MAIL_TO,
-      subject: `Partes ${period} · ${deviceName}`,
+      subject: `${resend ? "REENVÍO · " : ""}Partes ${period} · ${deviceName}`,
       text: `Se adjunta el Excel completo de ${period} correspondiente al dispositivo de ${deviceName}.\n\nRegistros incluidos: ${records.length}.`,
       attachments: [{ filename: fileName, content }]
     });
-    await database.write(markerPath, { sentAt: { ".sv": "timestamp" }, records: records.length, messageId: info.messageId || "" });
+    if (!resend) {
+      await database.write(markerPath, { sentAt: { ".sv": "timestamp" }, records: records.length, messageId: info.messageId || "" });
+    }
     sent++;
   }
-  console.log(`Envíos completados: ${sent}. Periodo: ${period}.`);
+  console.log(`${resend ? "Reenvíos" : "Envíos"} completados: ${sent}. Periodo: ${period}.`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
